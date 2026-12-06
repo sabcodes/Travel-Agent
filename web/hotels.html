@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="csrf-token" content="__CSRF_TOKEN__">
+  <title>Travel Agent · Hotel Finder</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/hotels.js" defer></script>
+</head>
+<body>
+<main>
+  <header>
+    <a class="brand" href="/">↗ Travel Agent</a>
+    <nav class="finder-switch" aria-label="Finder mode">
+      <a href="/">Flight Finder</a>
+      <a href="/hotels" aria-current="page">Hotel Finder</a>
+    </nav>
+  </header>
+  <section class="intro">
+    <p class="eyebrow">HOTELS &amp; RESORTS</p>
+    <h1>Find your next stay.</h1>
+    <p>Compare room options and total stay prices for your group.</p>
+  </section>
+  <p id="hotel-error" class="error" role="alert" hidden></p>
+  <section class="card" aria-label="Hotel search">
+    <form id="hotel-form">
+      <fieldset id="hotel-fields" disabled>
+        <div class="section-label">YOUR STAY <span>Booking.com · USD</span></div>
+        <div class="trip-grid hotel-trip-grid">
+          <label class="field">Where to?<input name="location" required maxlength="200" placeholder="Las Vegas, Nevada"></label>
+          <label class="field">Check-in<input name="check_in" type="date" required></label>
+          <label class="field">Checkout<input name="check_out" type="date" required></label>
+          <div class="hotel-party-grid">
+            <label class="field">Adults<input name="adults" type="number" min="1" max="30" value="2" required></label>
+            <label class="field">Children<input name="children" type="number" min="0" max="10" value="0" required></label>
+            <label class="field">Rooms<input name="rooms" type="number" min="1" max="30" value="1" required></label>
+          </div>
+        </div>
+        <details class="advanced hotel-advanced" id="hotel-advanced">
+          <summary>Advanced options</summary>
+          <div class="advanced-grid">
+            <label class="field">Property type
+              <select name="property_types">
+                <option value="hotel,resort">Hotels and resorts</option>
+                <option value="hotel">Hotels only</option>
+                <option value="resort">Resorts only</option>
+              </select>
+            </label>
+            <label class="field">Maximum stay total (USD)<input name="max_total_price" type="number" min="0" step=".01" placeholder="No limit"></label>
+            <label class="field">Minimum review score<input name="min_review_score" type="number" min="0" max="10" step=".1" placeholder="No minimum"></label>
+            <div class="hotel-checks">
+              <label><input name="exact_rooms" type="checkbox"> Require exact room count</label>
+              <label><input name="lookup_times" type="checkbox"> Look up times, amenities, and Area info</label>
+              <small class="hint">Checks up to five hotels for times, amenities, nearby places, and transit. Some facilities cost extra or have closures.</small>
+            </div>
+          </div>
+        </details>
+        <div class="search-footer hotel-search-footer">
+          <button class="primary" id="hotel-submit" type="submit">Find hotels <span aria-hidden="true">↗</span></button>
+        </div>
+      </fieldset>
+    </form>
+  </section>
+  <section id="hotel-progress" class="card progress-card" hidden>
+    <div class="progress-heading"><h2>Searching hotels</h2></div>
+    <p id="hotel-progress-message" class="hint" role="status"></p>
+  </section>
+  <section id="hotel-results" hidden>
+    <div class="results-heading">
+      <div><p class="eyebrow">YOUR OPTIONS</p><h2>Compare stays.</h2><p id="hotel-result-meta" role="status"></p></div>
+      <div class="downloads" id="hotel-downloads">
+        <a class="secondary" id="hotel-csv" href="/api/hotels/export.csv" download>Save CSV ↓</a>
+        <a class="text-button" href="/api/hotels/export.json" download>Save full JSON</a>
+      </div>
+    </div>
+    <p id="hotel-coverage" class="notice" hidden></p>
+    <p id="hotel-details-notice" class="notice" hidden></p>
+    <div id="hotel-best" class="best-fare" hidden></div>
+    <section id="hotel-comparison" class="card results-card" aria-label="Hotel comparison" hidden>
+      <div class="hotel-results-bar">
+        <h3>Matching hotels</h3>
+        <details class="hotel-column-picker">
+          <summary>Result columns</summary>
+          <fieldset id="hotel-columns" class="hotel-checks" aria-label="Optional result columns"></fieldset>
+        </details>
+      </div>
+      <div class="table-scroll" tabindex="0" role="region" aria-label="Hotel rates"><table id="hotel-rates"></table></div>
+      <p class="hint">Prices are for the full stay and party. Confirm taxes, fees, and room terms with the property before booking. Times are local to each property. Open its link for full House rules.</p>
+    </section>
+  </section>
+  <footer>Runs on your Mac. Powered by the hotel search CLI.</footer>
+</main>
+</body>
+</html>

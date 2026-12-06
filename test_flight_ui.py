@@ -8,6 +8,7 @@ import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from flight_scanner import FlightLookupError
@@ -289,6 +290,78 @@ class FlightUITests(unittest.TestCase):
         self.assertEqual(self.app.result(), view)
         self.assertEqual(self.app.state()["has_result"], True)
         self.assertEqual(self.app.filter({"max_price": 400}), view)
+
+    def test_hotel_routes_restore_search_and_export_the_selected_details(self):
+        from test_hotel_tools import page, property_result
+        from test_hotel_details import detail_data, response
+
+        def request(path, values=None, token=None):
+            handler = Handler.__new__(Handler)
+            handler.server = SimpleNamespace(app=self.app, server_port=8765)
+            handler.path = path
+            handler.headers = {"Host": "127.0.0.1:8765"}
+            handler.send = Mock()
+            if values is None:
+                handler.do_GET()
+            else:
+                payload = json.dumps(values).encode()
+                handler.headers.update({"Content-Length": str(len(payload)), "X-CSRF-Token": token or ""})
+                handler.rfile = io.BytesIO(payload)
+                handler.do_POST()
+            return handler.send.call_args
+
+        self.assertIn(b'href="/hotels"', request("/").args[0])
+        hotel_page = request("/hotels").args[0]
+        self.assertIn(self.app.csrf.encode(), hotel_page)
+        self.assertIn(b'id="hotel-form"', hotel_page)
+        self.assertIn(b'name="children" type="number"', hotel_page)
+        self.assertNotIn(b'name="children_ages"', hotel_page)
+        self.assertIn(b"setupColumns", request("/hotels.js").args[0])
+        values = {"location": "Cabo San Lucas", "check_in": "2027-01-15",
+                  "check_out": "2027-01-19", "adults": 4, "children": 2, "rooms": 1, "lookup_times": True}
+        self.assertEqual(request("/api/hotels/search", values).kwargs["status"], 403)
+        invalid = request("/api/hotels/search", {**values, "rooms": 0}, self.app.csrf)
+        self.assertEqual(invalid.kwargs["status"], 400)
+        invalid_count = request("/api/hotels/search", {**values, "children": 11}, self.app.csrf)
+        self.assertEqual(invalid_count.kwargs["status"], 400)
+
+        with patch("flight_ui.threading.Thread") as thread:
+            started = request("/api/hotels/search", values, self.app.csrf).args[0]
+            self.assertEqual(started["status"], "running")
+            duplicate = request("/api/hotels/search", values, self.app.csrf)
+            self.assertEqual(duplicate.kwargs["status"], 400)
+        worker = thread.call_args.kwargs
+        result = property_result(propertyUspBadges=[{"translatedName": "Pool"}])
+        result["basicPropertyData"]["ufi"] = -1698603
+        with patch("hotel_tools.fetch_page", return_value=page([result], nbChildren=2, childrenAges=[12, 12])) as fetch:
+            with patch("hotel_tools.urlopen", side_effect=lambda request, timeout:
+                       response(detail_data(json.loads(request.data)["operationName"]))) as details:
+                worker["target"](*worker["args"])
+        self.assertEqual(details.call_count, 3)
+        facility_request = json.loads(details.call_args_list[1].args[0].data)
+        self.assertEqual(facility_request["variables"]["input"]["searchConfig"]["childrenAges"], [12, 12])
+        occupancy = fetch.call_args.args[0]["variables"]["input"]
+        self.assertEqual(occupancy["nbChildren"], 2)
+        self.assertEqual(occupancy["childrenAges"], [12, 12])
+        state = request("/api/hotels/state").args[0]
+        self.assertEqual((state["status"], state["id"]), ("done", started["id"]))
+        self.assertEqual(state["settings"]["adults"], 4)
+        self.assertEqual(state["settings"]["children"], 2)
+        payload = request("/api/hotels/result").args[0]
+        self.assertEqual(payload["query"]["assumed_child_age"], 12)
+        self.assertEqual(payload["rates"][0]["displayed_total"], 800)
+        self.assertIn("Pool", payload["rates"][0]["property_amenities"])
+        self.assertEqual(payload["rates"][0]["check_in_time"], "16:00")
+        self.assertEqual(payload["rates"][0]["nearby_places"][0]["name"], "Example museum")
+        self.assertEqual(payload["rates"][0]["public_transport"][0]["walking_distance"], "800 ft")
+        exported = request("/api/hotels/export.csv?columns=beds")
+        header = exported.args[0].decode("utf-8-sig").splitlines()[0].split(",")
+        self.assertIn("room_details", header)
+        self.assertNotIn("property_amenities", header)
+        full = json.loads(request("/api/hotels/export.json").args[0])
+        self.assertIn("Pool", full["raw_rates"][0]["property_amenities"])
+        self.assertEqual(full["raw_rates"][0]["nearby_places"][0]["name"], "Example museum")
+        self.assertEqual(self.app.state()["status"], "idle")
 
     def test_http_restricts_host_origin_token_and_static_files(self):
         self.completed_snapshot()

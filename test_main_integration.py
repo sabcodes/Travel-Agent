@@ -92,7 +92,7 @@ class MainIntegrationTests(unittest.TestCase):
         self.assertIn("provider unavailable", output.getvalue())
         self.assertIn('"total_accommodation_searches": 1', output.getvalue())
 
-    @patch("stay_scanner.pyairbnb.search_all", side_effect=RuntimeError("provider changed"))
+    @patch("stay_scanner.airbnb_tools.search_stays", return_value={"stays": [], "source_errors": [{"status": "unavailable", "message": "provider changed"}]})
     @patch("main.search_accommodations", return_value=[])
     @patch("main.scan_flights")
     def test_stay_scan_emits_airbnb_provider_errors_in_json(

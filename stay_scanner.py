@@ -1,18 +1,13 @@
 """Public, login-free Airbnb stay lookup chained to flight itineraries."""
 
 import json
-import re
-from datetime import datetime
-from math import ceil, cos, radians
 from typing import Any, Dict, Iterable, List, Optional, Tuple
-from urllib.parse import urlencode
 
-import pyairbnb
-import requests
+import airbnb_tools
 
 
-# Geographic bounds are required by pyairbnb's public search endpoint.  They
-# cover the airport and primary tourist area for each configured destination.
+# Airport aliases preserve the existing destination names. Bounds remain available
+# to callers; the owned Airbnb client resolves location names directly.
 AIRBNB_AREAS: Dict[str, Dict[str, Any]] = {
     "CUN": {"name": "Cancun, Mexico", "ne": (21.31, -86.72), "sw": (21.05, -86.95), "zoom": 11},
     "MBJ": {"name": "Montego Bay, Jamaica", "ne": (18.55, -77.80), "sw": (18.42, -78.02), "zoom": 11},
@@ -32,144 +27,6 @@ AIRBNB_AREAS: Dict[str, Dict[str, Any]] = {
 }
 
 
-def parse_date_str(date_str: str):
-    """Parse a YYYY-MM-DD date and reject invalid values early."""
-    return datetime.strptime(date_str, "%Y-%m-%d").date()
-
-
-def _number(value: Any) -> Optional[float]:
-    try:
-        return float(str(value).replace(",", "").replace("$", ""))
-    except (TypeError, ValueError):
-        return None
-
-
-def _room_url(room_id: Any, check_in: str, check_out: str, adults: int) -> str:
-    query = urlencode({"check_in": check_in, "checkout": check_out, "adults": adults})
-    return f"https://www.airbnb.com/rooms/{room_id}?{query}"
-
-
-def _nightly_price(price: Dict[str, Any], nights: int) -> Optional[float]:
-    """Convert Airbnb's result-card price to a nightly USD amount.
-
-    Airbnb currently labels its primary card price as either a nightly figure or
-    a trip total (for example, ``$2,289 for 7 nights``).  Only divide when the
-    qualifier confirms that the amount spans the queried stay.
-    """
-    unit = price.get("unit", {}) if isinstance(price, dict) else {}
-    amount = _number(unit.get("amount"))
-    qualifier = str(unit.get("qualifier", "")).lower()
-    match = re.search(r"for\s+(\d+)\s+nights?", qualifier)
-    if amount is not None and match and int(match.group(1)) > 0:
-        return round(amount / int(match.group(1)), 2)
-    return amount
-
-
-def _stay_sort_key(stay: Dict[str, Any]) -> Tuple[Any, ...]:
-    """Rank by price, then use stable listing fields for exact ties."""
-    return (
-        stay["nightly_rate"],
-        stay["total_price"],
-        stay["listing_id"],
-        stay["name"],
-    )
-
-
-def _stay_identity(stay: Dict[str, Any]) -> Tuple[Any, ...]:
-    """Identify repeated result cards without merging unrelated listings."""
-    if stay["listing_id"]:
-        return ("listing_id", stay["listing_id"])
-    coordinates = stay.get("approximate_coordinates") or {}
-    return (
-        "fallback",
-        stay["name"].strip().casefold(),
-        coordinates.get("latitude"),
-        coordinates.get("longitude", coordinates.get("longitud")),
-    )
-
-
-def _listing_layout(listing: Dict[str, Any]) -> Dict[str, Optional[int]]:
-    """Extract bedrooms, beds, and bathrooms from Airbnb's result-card copy."""
-    content = listing.get("structuredContent", {}) if isinstance(listing, dict) else {}
-    lines = content.get("mapPrimaryLine", []) + content.get("primaryLine", [])
-    result = {"bedrooms": None, "beds": None, "bathrooms": None}
-    for line in lines:
-        body = str(line.get("body", "")).lower() if isinstance(line, dict) else ""
-        for field, pattern in {
-            "bedrooms": r"(\d+)\s+bedrooms?",
-            "beds": r"(\d+)\s+beds?",
-            "bathrooms": r"(\d+(?:\.5)?)\s+baths?",
-        }.items():
-            match = re.search(pattern, body)
-            if match:
-                result[field] = float(match.group(1)) if field == "bathrooms" else int(match.group(1))
-    return result
-
-
-def _stay_details(room_id: Any, check_in, check_out, adults: int) -> Dict[str, Any]:
-    """Fetch rich public listing data for one selected Airbnb stay."""
-    try:
-        data = pyairbnb.get_details(
-            room_id=int(room_id), check_in=check_in, check_out=check_out,
-            adults=adults, currency="USD", timeout=30,
-        )
-        amenities = []
-        for section in data.get("amenities", []):
-            for amenity in section.get("values", []):
-                if amenity.get("available"):
-                    amenities.append(amenity.get("title"))
-        return {
-            "room_type": data.get("room_type"),
-            "guest_capacity": data.get("person_capacity"),
-            "approximate_coordinates": data.get("coordinates"),
-            "is_superhost": data.get("is_super_host"),
-            "is_guest_favorite": data.get("is_guest_favorite"),
-            "description": data.get("description") or None,
-            "amenities": amenities,
-            "house_rules": data.get("house_rules", {}).get("general", []),
-            "photos": [image.get("url") for image in data.get("images", [])[:5] if image.get("url")],
-            "review_scores": data.get("rating", {}),
-            "recent_reviews": [
-                review.get("localizedReview", {}).get("comments") or review.get("comments")
-                for review in data.get("reviews", [])[:3]
-                if review.get("localizedReview", {}).get("comments") or review.get("comments")
-            ],
-        }
-    except Exception as error:
-        return {"error": str(error)}
-
-
-def _area_for(destination: str) -> Optional[Dict[str, Any]]:
-    code = destination.upper()
-    if code in AIRBNB_AREAS:
-        return AIRBNB_AREAS[code]
-    destination_normalized = destination.strip().lower()
-    known_area = next((area for area in AIRBNB_AREAS.values() if area["name"].lower() == destination_normalized), None)
-    if known_area:
-        return known_area
-    try:
-        response = requests.get(
-            "https://nominatim.openstreetmap.org/search",
-            params={"q": destination, "format": "jsonv2", "limit": 1},
-            headers={"User-Agent": "FlightStayTracker/1.0 (personal travel search)"},
-            timeout=12,
-        )
-        response.raise_for_status()
-        matches = response.json()
-        if not matches:
-            return None
-        latitude, longitude = float(matches[0]["lat"]), float(matches[0]["lon"])
-        longitude_delta = max(0.18, 0.25 / max(abs(cos(radians(latitude))), 0.1))
-        return {
-            "name": matches[0].get("display_name", destination),
-            "ne": (latitude + 0.18, longitude + longitude_delta),
-            "sw": (latitude - 0.18, longitude - longitude_delta),
-            "zoom": 10,
-        }
-    except (requests.RequestException, KeyError, TypeError, ValueError) as error:
-        print(f"[StayScanner] Could not resolve {destination}: {error}")
-        return None
-
 
 def scan_airbnb_stays(
     destination: str,
@@ -181,95 +38,18 @@ def scan_airbnb_stays(
     include_details: bool = False,
     source_errors: Optional[List[Dict[str, Any]]] = None,
 ) -> List[Dict[str, Any]]:
-    """Return up to ``max_results`` public Airbnb listings under the nightly cap.
-
-    `pyairbnb.search_all` exposes live result cards without an Airbnb login or
-    paid API key.  Public endpoint shape may change, so failures intentionally
-    degrade to no listings instead of interrupting flight alerts.
-    """
-    check_in = parse_date_str(check_in_str)
-    check_out = parse_date_str(check_out_str)
-    if check_out <= check_in:
-        raise ValueError("check_out must be after check_in")
-
-    area = _area_for(destination)
-    if area is None:
-        print(f"[StayScanner] No Airbnb geographic bounds configured for {destination}.")
-        return []
-
-    try:
-        results = pyairbnb.search_all(
-            check_in=check_in.isoformat(),
-            check_out=check_out.isoformat(),
-            ne_lat=area["ne"][0],
-            ne_long=area["ne"][1],
-            sw_lat=area["sw"][0],
-            sw_long=area["sw"][1],
-            zoom_value=area["zoom"],
-            price_min=0,
-            # Airbnb applies this filter to its displayed trip price in many
-            # markets, so use the complete-stay budget rather than nightly cap.
-            price_max=ceil(max_nightly_usd * (check_out - check_in).days),
-            adults=adults,
-            currency="USD",
-            timeout=30,
-        )
-    except Exception as error:
-        if source_errors is not None:
-            source_errors.append({
-                "component": "airbnb_stays",
-                "status": "unavailable",
-                "destination": destination,
-                "check_in": check_in_str,
-                "check_out": check_out_str,
-                "message": str(error),
-            })
-        print(f"[StayScanner] Error fetching Airbnb stays for {destination}: {error}")
-        return []
-
-    affordable: List[Dict[str, Any]] = []
-    nights = (check_out - check_in).days
-    for listing in results if isinstance(results, list) else []:
-        price = listing.get("price", {}) if isinstance(listing, dict) else {}
-        nightly = _nightly_price(price, nights)
-        if nightly is None or nightly > max_nightly_usd:
-            continue
-        total = _number(price.get("total", {}).get("amount"))
-        total_is_estimate = total is None or total <= 0
-        room_id = listing.get("room_id", "")
-        layout = _listing_layout(listing)
-        coordinates = listing.get("coordinates", {})
-        affordable.append({
-            "provider": "Airbnb",
-            "listing_id": str(room_id),
-            "name": listing.get("name") or listing.get("title") or "Airbnb stay",
-            "nightly_rate": nightly,
-            "total_price": total if not total_is_estimate else round(nightly * nights, 2),
-            "total_price_is_estimate": total_is_estimate,
-            "currency": "USD",
-            "rating": listing.get("rating", {}).get("value"),
-            "review_count": listing.get("rating", {}).get("reviewCount"),
-            "room_type": listing.get("title") or None,
-            "bedrooms": layout["bedrooms"],
-            "beds": layout["beds"],
-            "bathrooms": layout["bathrooms"],
-            "approximate_coordinates": coordinates if coordinates.get("latitude") else None,
-            "url": _room_url(room_id, check_in_str, check_out_str, adults) if room_id else "",
-        })
-
-    unique_stays: Dict[Tuple[Any, ...], Dict[str, Any]] = {}
-    for stay in affordable:
-        identity = _stay_identity(stay)
-        current = unique_stays.get(identity)
-        if current is None or _stay_sort_key(stay) < _stay_sort_key(current):
-            unique_stays[identity] = stay
-
-    selected = sorted(unique_stays.values(), key=_stay_sort_key)[:max_results]
-    if include_details:
-        for stay in selected:
-            if stay["listing_id"]:
-                stay["details"] = _stay_details(stay["listing_id"], check_in, check_out, adults)
-    return selected
+    """Use the owned, bounded Airbnb client and preserve completed partial results."""
+    location = AIRBNB_AREAS.get(destination.upper(), {}).get("name", destination)
+    snapshot = airbnb_tools.search_stays(
+        {"location": location, "check_in": check_in_str, "check_out": check_out_str, "adults": adults},
+        {"max_nightly_price": max_nightly_usd},
+        max_results=max_results, max_pages=3, details=min(max_results, 20) if include_details else 0,
+    )
+    if source_errors is not None:
+        source_errors.extend({"component": "airbnb_stays", "destination": destination,
+                              "check_in": check_in_str, "check_out": check_out_str, **error}
+                             for error in snapshot["source_errors"])
+    return snapshot["stays"]
 
 
 def _flight_dates(flight: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:

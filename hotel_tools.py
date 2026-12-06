@@ -4,14 +4,19 @@ Uses the website's read-only FullSearch operation, not the partner Demand API.
 No browser, credentials, captured cookies, or third-party packages are required.
 """
 import argparse
+from html import unescape
 import copy
 import csv
 import io
 import json
 import math
 import re
+import socket
+import shutil
+import ssl
 import sys
 import time
+import textwrap
 import unicodedata
 from collections import Counter
 from datetime import date, datetime, timedelta, timezone
@@ -245,6 +250,336 @@ def property_url(basic, query):
         "selected_currency": query["currency"]}, doseq=True)
 
 
+def room_details(units):
+    """Counts apply to each room type; bed alternatives are never added together."""
+    def count(value, minimum=1):
+        return value if type(value) is int and value >= minimum else None
+
+    details = []
+    for unit in units:
+        air_conditioning = unit.get("hasAirCondition")
+        details.append({
+            "name": unit.get("name"),
+            "rooms": count(unit.get("nbUnits")),
+            "beds_per_room": count(unit.get("nbAllBeds")),
+            "bed_configurations": [
+                {"beds_per_room": count(config.get("nbAllBeds")),
+                 "beds": [{"type_id": bed.get("type"), "count": count(bed.get("count"))}
+                          for bed in config.get("beds") or []]}
+                for config in unit.get("bedConfigurations") or []
+            ],
+            "bedrooms": count(unit.get("nbBedrooms"), minimum=0),
+            "bathrooms": count(unit.get("nbBathrooms"), minimum=0),
+            "kitchens": count(unit.get("nbKitchens"), minimum=0),
+            "living_rooms": count(unit.get("nbLivingrooms"), minimum=0),
+            "air_conditioning": air_conditioning if type(air_conditioning) is bool else None,
+        })
+    return details
+
+
+def property_location(basic, result):
+    address = basic.get("location") or {}
+    description = result.get("location") or {}
+
+    def coordinate(key, maximum):
+        value = address.get(key)
+        return value if type(value) in (int, float) and -maximum <= value <= maximum else None
+
+    return {
+        "address": address.get("address"),
+        "latitude": coordinate("latitude", 90),
+        "longitude": coordinate("longitude", 180),
+        "display_location": description.get("displayLocation"),
+        "distance_description": description.get("mainDistance"),
+        "public_transport_description": description.get("publicTransportDistanceDescription"),
+        "beach_distance_description": description.get("beachDistance"),
+        "beach_walking_time": description.get("beachWalkingTime"),
+    }
+
+
+def property_photo(basic):
+    main = (basic.get("photos") or {}).get("main") or {}
+    for field in ("highResJpegUrl", "highResUrl", "lowResJpegUrl", "lowResUrl"):
+        path = (main.get(field) or {}).get("relativeUrl")
+        if isinstance(path, str) and path.startswith("/xdata/images/hotel/"):
+            return "https://cf.bstatic.com" + path
+    return None
+
+
+def advertised_discounts(price_info, currency):
+    discounts = [
+        {"name": (discount.get("name") or {}).get("translation"),
+         "description": (discount.get("description") or {}).get("translation"),
+         "amount": rounded(amount(discount.get("amount"), currency))}
+        for discount in price_info.get("discounts") or []
+    ]
+    badges = [(badge.get("name") or {}).get("translation") for badge in price_info.get("badges") or []]
+    before = (price_info.get("priceBeforeDiscount") or {}).get("amountPerStay")
+    return {"discounts": discounts, "discount_badges": [name for name in badges if name],
+            "price_before_discount": rounded(amount(before, currency))}
+
+
+# Public read-only operations observed in the December 1, 2026 property HARs.
+FACILITIES_HASH = "fb3f029af7d7379389bc53b43e57dcd646cc8991034856739b223697cb93487a"
+SURROUNDINGS_HASH = "52d291073fd48a4235dab094a1e8e4705803778242942bb29a50dd71ee0da9b0"
+FAQ_QUERY = """query PropertyFaq($input: LandingQueriesInput!) {
+  landingContent(input: $input) {
+    propertyFaq { title questions { question answer } }
+  }
+}"""
+
+
+def property_http_error(status):
+    if status in (202, 401, 403):
+        state = "blocked"
+    elif status == 429:
+        state = "rate_limited"
+    else:
+        state = "unavailable"
+    return SourceError(state, f"HTTP {status}")
+
+
+def property_detail_key(rate):
+    parsed = urlsplit(rate.get("booking_url", ""))
+    if (parsed.scheme != "https" or parsed.netloc != "www.booking.com"
+            or not re.fullmatch(r"/hotel/[a-z]{2}/[A-Za-z0-9_-]+\.html", parsed.path)):
+        return None
+    # Facilities and closure information can depend on the stay/party.
+    return (rate["property_id"], parsed.path, rate["check_in"], rate["check_out"],
+            rate["adults"], tuple(rate["children_ages"]), rate["requested_rooms"], rate["currency"])
+
+
+def property_detail_payload(group, rate):
+    path = urlsplit(rate["booking_url"]).path
+    if group == "times":
+        return {"operationName": "PropertyFaq", "query": FAQ_QUERY,
+                "variables": {"input": {"originalUri": path}}}
+    country, page = path.split("/")[2:4]
+    scope = {"searchConfigDate": {"checkin": rate["check_in"], "checkout": rate["check_out"]},
+             "nbRooms": rate["requested_rooms"], "nbAdults": rate["adults"],
+             "nbChildren": len(rate["children_ages"]), "childrenAges": rate["children_ages"]}
+    if group == "amenities":
+        return {"operationName": "Facilities",
+                "extensions": {"persistedQuery": {"version": 1, "sha256Hash": FACILITIES_HASH}},
+                "variables": {"isPropertyFacilitiesBlockOn": True,
+                    "shouldGetRelevantForYourTrip": True, "shouldGetRestaurantAttributesDesktop": False,
+                    "relevantForYourTripInput": [{"criterion": "relevantForYourTrip", "criterionParams": {"limit": 10}}],
+                    "facilitiesExcludeGroups": [37, 38, 39, 40, 41],
+                    "input": {"pageNameDetails": {"countryCode": country, "pagename": page[:-5]},
+                              "searchConfig": scope, "selectedFilters": ""}}}
+    if type(rate.get("property_ufi")) is not int:
+        raise SourceError("not_reported", "Property geography unavailable")
+    hotel_id = int(rate["property_id"])
+    variables = {"input": {"hotelId": hotel_id, "hotelUfi": rate["property_ufi"]},
+                 "includeSupermarkets": False, "includeSkiSurroundings": False, "includeEndorsements": False,
+                 "bestCommuteInput": {"evaluationCriteria": ["ShortestDistance"]},
+                 "endorsementGroupsInput": {"hotelId": hotel_id, "limit": 3}}
+    for name, limit, distance in (
+            ("airportsInput", 3, 100), ("beachInput", 5, 10), ("diningInput", 3, 50),
+            ("landmarkInput", 10, 20), ("nearbyLandmarkInput", 10, 20), ("skiInput", 3, 50),
+            ("transportInput", 2, 20), ("naturalBeautyInput", 1, 15), ("supermarketsInput", 3, 100)):
+        variables[name] = {"limit": limit, "maxDistanceKm": distance}
+    return {"operationName": "PropertySurroundingsBlockDesktop", "variables": variables,
+            "extensions": {"persistedQuery": {"version": 1, "sha256Hash": SURROUNDINGS_HASH}}}
+
+
+def fetch_property_data(payload, currency, timeout):
+    """One bounded request, without browser headers, captured authentication or retries."""
+    request = Request(ENDPOINT + "?" + urlencode({"lang": "en-us", "selected_currency": currency}),
+                      data=json.dumps(payload).encode(),
+                      headers={"Content-Type": "application/json", "User-Agent": "TravelAgentDealTracker/1.0"})
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            if response.status != 200:
+                raise property_http_error(response.status)
+            resolved = urlsplit(response.geturl())
+            if resolved.scheme != "https" or resolved.netloc != "www.booking.com" or resolved.path != "/dml/graphql":
+                raise SourceError("unavailable", "Unexpected detail redirect")
+            body = response.read(10_000_001)
+            if len(body) > 10_000_000:
+                raise SourceError("unavailable", "Detail response exceeded 10 MB")
+        try:
+            data = json.loads(body)
+        except (ValueError, UnicodeDecodeError):
+            lower = body.lower()
+            challenge = any(marker in lower for marker in (b"awswaf", b"challenge.js", b"captcha", b"enable javascript"))
+            raise SourceError("blocked" if challenge else "schema_changed", "Detail request did not return JSON") from None
+        if not isinstance(data, dict) or data.get("errors") or not isinstance(data.get("data"), dict):
+            raise SourceError("schema_changed", "Detail operation returned errors or missing data")
+        return data["data"]
+    except HTTPError as error:
+        failure = property_http_error(error.code)
+        error.close()
+        raise failure from None
+    except OSError as error:
+        cause = error.reason if isinstance(error, URLError) else error
+        reason = ("request timed out" if isinstance(cause, TimeoutError) else
+                  "DNS lookup failed" if isinstance(cause, socket.gaierror) else
+                  "TLS error" if isinstance(cause, ssl.SSLError) else "network error")
+        raise SourceError("unavailable", reason) from None
+
+
+def area_places(items, category, kind=None):
+    places = []
+    if not isinstance(items, list):
+        raise SourceError("schema_changed", "Unexpected Area info records")
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            raise SourceError("schema_changed", "Unexpected Area info place")
+        distance = (item.get("realDistance") or {}).get("commuteDistance") or {}
+        duration = (item.get("realDistance") or {}).get("commuteTime") or {}
+        best = (item.get("commute") or {}).get("best") or {}
+        route = best.get("commuteDetails") or {}
+        place = {"category": category, "type": kind, "name": item["name"],
+                 "distance_description": item.get("distanceLocalized"),
+                 "walking_distance": distance.get("byFootLocalized"), "walking_time": duration.get("byFootLocalized"),
+                 "driving_distance": distance.get("byCarLocalized"), "driving_time": duration.get("byCarLocalized")}
+        # General distance and a driving route must never be presented as walking distance.
+        mode = {"ByFoot": "walking", "ByCar": "driving"}.get(best.get("commuteType"))
+        if mode:
+            place[mode + "_distance"] = place[mode + "_distance"] or route.get("distanceLocalized")
+            place[mode + "_time"] = place[mode + "_time"] or route.get("timeLocalized")
+        places.append(place)
+    return places
+
+
+def parse_property_details(group, data, rate):
+    if group == "times":
+        questions = data["landingContent"]["propertyFaq"]["questions"]
+        if not isinstance(questions, list):
+            raise SourceError("schema_changed", "Unexpected property FAQ")
+        fields = {"check_in_time": None, "check_out_time": None, "property_time_policy": None}
+        time_pattern = r"((?:[01]?\d|2[0-3]):[0-5]\d(?:\s*[AP]M)?)\b"
+        for question in questions:
+            if not re.search(r"check-in.*check-out", question["question"], re.I):
+                continue
+            answer = unescape(re.sub(r"<[^>]*>", " ", question["answer"]))
+            fields["property_time_policy"] = " ".join(answer.split())
+            for label, field, prefix in (("check-in", "check_in_time", "from"),
+                                         ("check-out", "check_out_time", "until|by")):
+                match = re.search(r"\b" + label + r"\b.*?\b(?:" + prefix + r")\s+" + time_pattern, answer, re.I)
+                if match:
+                    fields[field] = match.group(1)
+            if fields["check_in_time"] or fields["check_out_time"]:
+                break
+        return fields, bool(fields["check_in_time"] or fields["check_out_time"])
+    if group == "amenities":
+        details = data["hotelPageByPageName"]["propertyDetails"]
+        if str(details["id"]) != rate["property_id"]:
+            raise SourceError("scope_mismatch", "Details identify another property")
+        facilities = details["facilities"]
+        if not isinstance(facilities, list):
+            raise SourceError("schema_changed", "Unexpected property facilities")
+        names, records = [], []
+        for facility in facilities:
+            for instance in facility.get("instances") or []:
+                title = instance["title"]
+                if not isinstance(title, str):
+                    raise SourceError("schema_changed", "Unexpected facility name")
+                attributes = instance.get("attributes") or {}
+                payment = attributes.get("paymentInfo") or {}
+                closures = attributes.get("closureScheduleDuringStay") or []
+                notes = []
+                if payment.get("chargeMode") == "PAID":
+                    notes.append("extra charge")
+                if attributes.get("isOffsite"):
+                    notes.append("off site")
+                if closures:
+                    notes.append("closure reported for these dates")
+                names.append(title + (" (" + "; ".join(notes) + ")" if notes else ""))
+                records.append({"name": title, "payment_info": payment, "offsite": attributes.get("isOffsite"),
+                                "closures_during_stay": closures})
+        return {"property_amenities": list(dict.fromkeys(names)), "property_facilities": records}, bool(records)
+    surroundings = data["propertySurroundings"]
+    transport, nearby = [], []
+    for kind, items in (surroundings.get("publicTransport") or {}).items():
+        if kind != "__typename":
+            transport.extend(area_places(items, "public_transport", kind))
+    for kind, items in (surroundings.get("landmarks") or {}).items():
+        if kind != "__typename":
+            nearby.extend(area_places(items, "attractions", kind))
+    for kind, items in (surroundings.get("dining") or {}).items():
+        if kind != "__typename":
+            nearby.extend(area_places(items, "dining", kind))
+    for kind, items in (surroundings.get("naturalBeauty") or {}).items():
+        if kind != "__typename":
+            nearby.extend(area_places(items, "nature", kind))
+    nearby.extend(area_places(surroundings.get("airports") or [], "airports"))
+    nearby.extend(area_places(surroundings.get("beaches") or [], "beaches"))
+    return {"public_transport": transport, "nearby_places": nearby}, bool(transport or nearby)
+
+
+def enrich_property_details(snapshot, limit, timeout, progress=None):
+    """Check at most N property/stay scopes, with up to three read-only data requests each."""
+    cache, requests, stopped = {}, 0, False
+    for rate in snapshot["rates"]:
+        key = property_detail_key(rate)
+        if key is None or key in cache:
+            continue
+        if len(cache) >= limit:
+            break
+        source = urlsplit(rate["booking_url"])._replace(query="", fragment="").geturl()
+        details = {"property_details_source": source, "property_details_checked_at": utc_now(),
+                   "property_times_source": source, "property_detail_statuses": {
+                       group: {"status": "not_requested", "error": None} for group in ("times", "amenities", "area")}}
+        for group in details["property_detail_statuses"]:
+            if progress:
+                progress({"stage": "property_details", "property": rate["name"], "index": len(cache) + 1,
+                          "limit": limit, "group": group})
+            state = details["property_detail_statuses"][group]
+            try:
+                payload = property_detail_payload(group, rate)
+                requests += 1
+                data = fetch_property_data(payload, rate["currency"], timeout)
+                fields, reported = parse_property_details(group, data, rate)
+                details.update(fields)
+                state["status"] = "reported" if reported else "not_reported"
+            except SourceError as error:
+                state.update(status=error.status, error=str(error))
+            except (KeyError, TypeError, ValueError, AttributeError):
+                state.update(status="schema_changed", error="Unexpected property detail schema")
+            if state["status"] in ("blocked", "rate_limited"):
+                stopped = True
+                break
+        details["property_times_status"] = details["property_detail_statuses"]["times"]["status"]
+        details["property_details_error"] = details["property_detail_statuses"]["times"]["error"]
+        cache[key] = details
+        if stopped:
+            break
+    # Apply to retained offers too, so local filtering/JSON replay never loses successful details.
+    for rate in [*snapshot.get("raw_rates", []), *snapshot["rates"]]:
+        details = cache.get(property_detail_key(rate))
+        if details is None:
+            continue
+        existing = rate.get("property_amenities", [])
+        rate.update(copy.deepcopy(details))
+        if "property_amenities" in details:
+            rate["property_amenities"] = list(dict.fromkeys([*existing, *details["property_amenities"]]))
+    snapshot["property_details_requests"] = requests
+    snapshot.setdefault("timings", {})["http_requests"] = snapshot.get("timings", {}).get("http_requests", 0) + requests
+
+
+def property_detail_message(rate, group="times"):
+    state = (rate.get("property_detail_statuses") or {}).get(group, {
+        "status": rate.get("property_times_status", "not_requested"), "error": rate.get("property_details_error")})
+    message = {"not_requested": "Details not checked", "blocked": "Detail request blocked",
+               "rate_limited": "Detail request rate limited", "unavailable": "Details unavailable",
+               "schema_changed": "Detail response changed", "scope_mismatch": "Details identify another property"
+               }.get(state["status"], "Detail not reported")
+    return message + (f" ({state['error']})" if state.get("error") else "")
+
+
+def place_description(place):
+    parts = [place["name"]]
+    if place.get("distance_description"):
+        parts.append("distance " + place["distance_description"])
+    for mode in ("walking", "driving"):
+        route = " / ".join(filter(None, (place.get(mode + "_distance"), place.get(mode + "_time"))))
+        if route:
+            parts.append(mode + " " + route)
+    return " · ".join(parts)
+
+
 def parse_rate(result, query, checked_at, source):
     """Keep the complete party offer together, including repeated room blocks."""
     basic = result.get("basicPropertyData") or {}
@@ -299,12 +634,20 @@ def parse_rate(result, query, checked_at, source):
     room_names = [u.get("name") for u in units if u.get("name")]
     return {**identity, "provider": "Booking.com", "property_type_id": basic.get("accommodationTypeId"),
             "property_type": next((k for k, v in PROPERTY_TYPES.items() if v == basic.get("accommodationTypeId")), "other"),
+            "property_ufi": basic.get("ufi") if type(basic.get("ufi")) is int else None,
             "city": (basic.get("location") or {}).get("city"), "country_code": (basic.get("location") or {}).get("countryCode"),
             "search_location": query["location"], "stars": (basic.get("starRating") or {}).get("value"),
             "review_score": review.get("score") if review.get("showScore") else None, "review_count": review.get("reviewCount"),
             "check_in": query["check_in"], "check_out": query["check_out"], "nights": query["nights"],
             "adults": query["adults"], "children_ages": query["children_ages"], "requested_rooms": query["rooms"],
             "offered_rooms": offered_rooms, "room_match": "unknown" if offered_rooms is None else "exact" if offered_rooms == query["rooms"] else "different",
+            "room_details": room_details(units), "check_in_time": None, "check_out_time": None,
+            "property_location": property_location(basic, result),
+            "photo_url": property_photo(basic),
+            "property_amenities": list(dict.fromkeys(badge["translatedName"] for badge in
+                result.get("propertyUspBadges") or [] if badge.get("translatedName"))),
+            **advertised_discounts(price_info, query["currency"]),
+            "property_times_status": "not_requested", "property_times_source": None,
             "room_names": room_names, "rate_blocks": blocks, "currency": query["currency"],
             "displayed_total": rounded(price), "displayed_nightly_average": rounded(price / query["nights"]),
             "reported_charges": charges, "reported_charges_aggregate": rounded(aggregate),
@@ -613,7 +956,94 @@ def import_har(path, entry_index):
     raise ValueError("entry is not a Booking.com FullSearch record; use inspect-har to choose an entry")
 
 
-def csv_export(snapshot):
+DETAIL_METADATA = ("property_detail_statuses", "property_details_source", "property_details_checked_at")
+PROPERTY_DETAIL_FIELDS = ("property_location", "photo_url", "property_amenities", "property_facilities",
+                          "public_transport", "nearby_places", *DETAIL_METADATA,
+                          "price_before_discount", "discounts", "discount_badges")
+TIME_FIELDS = ("check_in_time", "check_out_time", "property_time_policy", "property_times_status", "property_times_source", "property_details_error")
+LOCATION_COLUMNS = {
+    "location": ("address", "latitude", "longitude", "display_location", "distance_description"),
+    "transport": ("public_transport_description", "beach_distance_description", "beach_walking_time"),
+}
+ROOM_COLUMNS = {
+    "beds": ("beds_per_room", "bed_configurations"),
+    "layout": ("bedrooms", "bathrooms", "kitchens", "living_rooms"),
+    "amenities": ("air_conditioning",),
+}
+DETAIL_COLUMNS = {
+    "times": (*TIME_FIELDS, *DETAIL_METADATA),
+    "beds": ("room_details",),
+    "location": ("property_location",),
+    "transport": ("property_location", "public_transport", *DETAIL_METADATA),
+    "nearby": ("nearby_places", *DETAIL_METADATA),
+    "layout": ("room_details",),
+    "amenities": ("property_amenities", "property_facilities", "room_details", *DETAIL_METADATA),
+    "photos": ("photo_url",),
+    "discounts": ("price_before_discount", "discounts", "discount_badges"),
+}
+ALL_DETAIL_COLUMNS = frozenset(DETAIL_COLUMNS)
+ALL_DETAIL_FIELDS = frozenset(field for fields in DETAIL_COLUMNS.values() for field in fields)
+
+
+def select_columns(include, omit):
+    """Resolve the optional column groups before running a search or loading a file."""
+    include = include.strip().lower()
+    if include == "all":
+        selected = ALL_DETAIL_COLUMNS
+    else:
+        selected = set() if include == "none" else set(split_values(include))
+    excluded = set(split_values(omit.lower()))
+    invalid = (selected | excluded) - ALL_DETAIL_COLUMNS
+    if invalid:
+        raise ValueError(f"unknown detail columns: {', '.join(sorted(invalid))}. Choose from {', '.join(DETAIL_COLUMNS)}")
+    return selected - excluded
+
+
+def detail_fields(columns):
+    return {field for group in columns for field in DETAIL_COLUMNS[group]}
+
+
+def select_rate_details(rate, columns, fields):
+    selected = {key: value for key, value in rate.items() if key not in ALL_DETAIL_FIELDS or key in fields}
+    states = selected.get("property_detail_statuses")
+    if states:
+        groups = ({"times"} if "times" in columns else set()) | ({"amenities"} if "amenities" in columns else set())
+        if columns & {"transport", "nearby"}:
+            groups.add("area")
+        selected["property_detail_statuses"] = {k: v for k, v in states.items() if k in groups}
+    location = selected.get("property_location")
+    if location:
+        location_keys = {key for group in columns & LOCATION_COLUMNS.keys() for key in LOCATION_COLUMNS[group]}
+        selected["property_location"] = {key: value for key, value in location.items() if key in location_keys}
+    rooms = selected.get("room_details")
+    if rooms:
+        room_keys = {"name", "rooms"}
+        for group in columns & ROOM_COLUMNS.keys():
+            room_keys.update(ROOM_COLUMNS[group])
+        selected["room_details"] = [
+            {key: value for key, value in room.items() if key in room_keys} for room in rooms
+        ]
+    return selected
+
+
+def select_output_details(output, columns):
+    if columns == ALL_DETAIL_COLUMNS:
+        return output
+    fields = detail_fields(columns)
+
+    def visit(value):
+        if isinstance(value, list):
+            return [visit(item) for item in value]
+        if isinstance(value, dict):
+            if "property_id" in value and "displayed_total" in value:
+                return select_rate_details(value, columns, fields)
+            return {key: visit(item) for key, item in value.items()}
+        return value
+
+    return visit(output)
+
+
+def csv_export(snapshot, columns=ALL_DETAIL_COLUMNS):
     if snapshot["kind"] == "booking_hotel_comparison":
         stream = io.StringIO(newline="")
         rows, fields = [], ["record_type", "status", "source_errors"]
@@ -621,7 +1051,7 @@ def csv_export(snapshot):
         for original in snapshot["searches"]:
             search = copy.deepcopy(original)
             search["rates"] = [r for r in search["rates"] if (rate_key(r), r.get("search_location")) in selected]
-            reader = csv.DictReader(io.StringIO(csv_export(search)))
+            reader = csv.DictReader(io.StringIO(csv_export(search, columns)))
             fields = reader.fieldnames
             rows.extend(reader)
         writer = csv.DictWriter(stream, fieldnames=[*fields, "planned_searches", "completed_searches", "date_coverage"])
@@ -635,10 +1065,14 @@ def csv_export(snapshot):
     fields = ["record_type", "status", "coverage_status", "reported_total", "rows_fetched", "location", "destination_id", "destination_type",
               "price_basis", "source", "checked_at", "property_id", "name", "property_type",
               "city", "check_in", "check_out", "nights", "adults", "children_ages", "requested_rooms", "offered_rooms", "room_match",
+              "room_details", *TIME_FIELDS,
+              *PROPERTY_DETAIL_FIELDS,
               "room_names", "rate_blocks", "stars", "review_score", "currency", "displayed_total", "displayed_nightly_average",
               "known_excluded_charges_total", "displayed_plus_known_excluded", "reported_charges_aggregate", "reported_charges",
               "fees_status", "tax_exception_count", "taxes_and_fees_complete", "final_payable_total", "free_cancellation_advertised", "no_prepayment_advertised", "refund_terms",
               "meal_plan", "availability_status", "price_source", "quote_checked_at", "booking_url", "source_errors"]
+    selected_fields = detail_fields(columns)
+    fields = [field for field in fields if field not in ALL_DETAIL_FIELDS or field in selected_fields]
     writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
     writer.writeheader()
     def safe_row(row):
@@ -657,6 +1091,8 @@ def csv_export(snapshot):
               "price_basis": snapshot["price_basis"], "source": snapshot["source"], "checked_at": snapshot["checked_at"]}
     writer.writerow(safe_row({**common, "record_type": "coverage", "source_errors": snapshot["source_errors"]}))
     for rate in snapshot["rates"]:
+        if columns != ALL_DETAIL_COLUMNS:
+            rate = select_rate_details(rate, columns, selected_fields)
         writer.writerow(safe_row({**common, **rate, "record_type": "rate"}))
     return stream.getvalue()
 
@@ -666,6 +1102,8 @@ def compact_rate(rate):
         return None
     fields = ("property_id", "name", "search_location", "city", "stars", "review_score", "check_in", "check_out", "nights",
               "currency", "displayed_total", "displayed_nightly_average", "requested_rooms", "offered_rooms", "room_match",
+              "room_details", *TIME_FIELDS,
+              *PROPERTY_DETAIL_FIELDS,
               "room_names", "known_excluded_charges_total", "displayed_plus_known_excluded", "fees_status", "taxes_and_fees_complete",
               "final_payable_total", "meal_plan", "free_cancellation_advertised", "refund_terms", "availability_status", "price_source", "quote_checked_at", "booking_url")
     result = {key: rate.get(key) for key in fields}
@@ -712,20 +1150,173 @@ def compact_plan(plan):
             "party": {key: plan["queries"][0][key] for key in ("adults", "rooms", "children_ages", "currency")}}
 
 
-def render(snapshot, fmt):
+def terminal_width(text):
+    return sum(0 if unicodedata.combining(char) else 2 if unicodedata.east_asian_width(char) in "WF" else 1
+               for char in text)
+
+
+def terminal_wrap(value, width):
+    text = " ".join("".join(char if char.isprintable() else " " for char in str(value)).split())
+    lines = []
+    for line in textwrap.wrap(text, width=max(1, width)) or [""]:
+        part, size = "", 0
+        for char in line:
+            length = terminal_width(char)
+            if size + length > width and part:
+                lines.append(part)
+                part, size = "", 0
+            part += char
+            size += length
+        lines.append(part)
+    return lines
+
+
+def terminal_grid(headers, rows, widths, numeric=()):
+    border = "+" + "+".join("-" * (width + 2) for width in widths) + "+"
+    lines = [border]
+    for index, row in enumerate([headers, *rows]):
+        cells = [terminal_wrap(value, width) for value, width in zip(row, widths)]
+        for n in range(max(map(len, cells))):
+            padded = []
+            for column, (cell, width) in enumerate(zip(cells, widths)):
+                value = cell[n] if n < len(cell) else ""
+                padding = " " * max(0, width - terminal_width(value))
+                padded.append(padding + value if index and column in numeric else value + padding)
+            lines.append("| " + " | ".join(padded) + " |")
+        lines.append(border)
+    return lines
+
+
+def hotel_overview(rates, width, comparison=False):
+    headers = ["#", "Property", "Stay total", "Avg/night", "Rooms", "Known extras"]
+    rows = []
+    for index, rate in enumerate(rates, 1):
+        property_name = rate["name"]
+        if comparison:
+            property_name += (f" | {rate.get('search_location', rate.get('city', ''))}"
+                              f" | {rate['check_in']} to {rate['check_out']}")
+        extras = rate.get("known_excluded_charges_total")
+        rooms = f"{rate['offered_rooms'] if rate['offered_rooms'] is not None else '?'}/{rate['requested_rooms']}"
+        if rate.get("room_match") == "different":
+            rooms += " !"
+        rows.append([str(index), property_name, f"{rate['currency']} {rate['displayed_total']:,.2f}",
+                     f"{rate['displayed_nightly_average']:,.2f}", rooms,
+                     "unknown" if extras is None else f"{extras:,.2f}"])
+    widths = [max(terminal_width(row[i]) for row in [headers, *rows]) for i in range(len(headers))]
+    available = width - sum(w for i, w in enumerate(widths) if i != 1) - 3 * len(headers) - 1
+    if available < 16:
+        # A narrow terminal gets two columns so prices/room counts remain readable.
+        narrow = [[row[0] + ". " + row[1],
+                   f"{row[2]} | {row[3]}/night | Rooms {row[4]} | Known extras {row[5]}"] for row in rows]
+        left = max(12, (width - 7) // 2)
+        return terminal_grid(["Property", "Quote"], narrow, [left, max(12, width - 7 - left)])
+    widths[1] = min(widths[1], available)
+    return terminal_grid(headers, rows, widths, numeric=(0, 2, 3, 4, 5))
+
+
+
+def table_rate_details(rate, columns):
+    location = rate.get("property_location") or {}
+    address = [location.get(key) for key in ("address", "display_location", "distance_description")]
+    latitude, longitude = location.get("latitude"), location.get("longitude")
+    if latitude is not None and longitude is not None:
+        address.append(f"{latitude}, {longitude}")
+    transport = [location.get(key) for key in
+                 ("public_transport_description", "beach_distance_description", "beach_walking_time")]
+
+    transport.extend(place_description(p) for p in rate.get("public_transport") or [])
+    nearby = [place_description(p) for p in rate.get("nearby_places") or []]
+    beds, layouts = [], []
+    amenities = list(rate.get("property_amenities") or [])
+    for room in rate.get("room_details") or []:
+        name = room.get("name") or "Room"
+        beds.append(f"{name}: {room.get('beds_per_room') or 'unknown'}")
+        layout = [f"{room[key]} {label}" for key, label in
+                  (("bedrooms", "bedrooms"), ("bathrooms", "bathrooms"),
+                   ("kitchens", "kitchens"), ("living_rooms", "living rooms"))
+                  if room.get(key) is not None]
+        if room.get("air_conditioning") is not None:
+            air_conditioning = "A/C" if room["air_conditioning"] else "no A/C"
+            amenities.append(f"{name}: {air_conditioning}")
+        if layout:
+            layouts.append(f"{name}: {', '.join(layout)}")
+
+    discounts = list(rate.get("discount_badges") or [])
+    for discount in rate.get("discounts") or []:
+        name, amount = discount.get("name") or "Discount", discount.get("amount")
+        discounts.append(name if amount is None else f"{name} ({amount:.2f} {rate['currency']})")
+    before = rate.get("price_before_discount")
+    if before is not None and before > rate["displayed_total"]:
+        discounts.append(f"Before discount: {before:.2f} {rate['currency']}")
+
+
+    values = [
+        ("times", "Check-in time", rate.get("check_in_time") or property_detail_message(rate)),
+        ("times", "Checkout time", rate.get("check_out_time") or property_detail_message(rate)),
+        ("beds", "Beds per room", ", ".join(beds)),
+        ("location", "Address and distance", ", ".join(map(str, filter(None, address)))),
+        ("transport", "Transport and walking", ", ".join(map(str, filter(None, transport))) or property_detail_message(rate, "area")),
+        ("nearby", "Area info", ", ".join(nearby) or property_detail_message(rate, "area")),
+        ("layout", "Room layout", ", ".join(layouts)),
+        ("amenities", "Amenities", ", ".join(amenities) or property_detail_message(rate, "amenities")),
+        ("photos", "Photo", rate.get("photo_url")),
+        ("discounts", "Advertised discounts", ", ".join(dict.fromkeys(discounts))),
+    ]
+    return [(label, value or "unknown") for group, label, value in values if group in columns]
+
+
+
+def render(snapshot, fmt, columns=ALL_DETAIL_COLUMNS):
     if fmt == "json":
-        return json.dumps(snapshot, ensure_ascii=False, indent=2, allow_nan=False) + "\n"
+        return json.dumps(select_output_details(snapshot, columns), ensure_ascii=False, indent=2, allow_nan=False) + "\n"
     if fmt == "csv":
-        return csv_export(snapshot)
+        return csv_export(snapshot, columns)
     if fmt == "summary":
-        return json.dumps(compact_summary(snapshot), ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
+        summary = select_output_details(compact_summary(snapshot), columns)
+        return json.dumps(summary, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
     coverage = snapshot["coverage"]
     description = (f"{coverage['completed_searches']}/{coverage['planned_searches']} searches | {coverage['date_coverage']}"
                    if snapshot["kind"] == "booking_hotel_comparison" else f"{coverage['rows_fetched']} rows fetched / {coverage['reported_total']} reported")
-    lines = [f"{snapshot['status']} | {description} | {snapshot['matching_rate_count']} matching quotes",
-             "Prices are displayed party/stay amounts; final fees and refund terms require verification.",
-             "Location\tCheck-in\tCheckout\tTotal\tAvg/night\tCurrency\tRooms offered/requested\tProperty\tCharges"]
-    lines.extend(f"{r.get('search_location', r.get('city', ''))}\t{r['check_in']}\t{r['check_out']}\t{r['displayed_total']:.2f}\t{r['displayed_nightly_average']:.2f}\t{r['currency']}\t{r['offered_rooms']}/{r['requested_rooms']}\t{r['name']}\t{r['fees_status']}" for r in snapshot["rates"])
+    width = max(40, min(160, shutil.get_terminal_size(fallback=(120, 24)).columns))
+    lines = [f"HOTEL RESULTS | {snapshot['status']}", description,
+             f"Showing {len(snapshot['rates'])} of {snapshot['matching_rate_count']} matching quotes."]
+    query = snapshot.get("query")
+    if query:
+        children = len(query.get("children_ages", []))
+        lines.insert(1, f"{query['location']} | {query['check_in']} to {query['check_out']} | "
+                     f"{query['nights']} nights | {query['adults']} adults"
+                     + (f" + {children} children" if children else "")
+                     + f" | {query['rooms']} requested rooms")
+    lines.extend(["", *hotel_overview(snapshot["rates"], width, snapshot["kind"] == "booking_hotel_comparison"), ""])
+    lines.extend(terminal_wrap("Prices are displayed totals for the full party and stay. Avg/night and known extras use the row's currency. "
+                               "Known extras may not include every fee; confirm the final payable amount.", width))
+    if any(rate.get("room_match") == "different" for rate in snapshot["rates"]):
+        lines.extend(terminal_wrap("! Offered rooms differ from the requested count. Rooms are shown as offered/requested.", width))
+    if not snapshot["rates"]:
+        lines.append("No matching hotel quotes.")
+    if columns and snapshot["rates"]:
+        lines.extend(["", "HOTEL DETAILS (times are local; unreported details are unknown)"])
+        for index, rate in enumerate(snapshot["rates"], 1):
+            lines.extend(["", *terminal_wrap(f"{index}. {rate['name']}", width)])
+            for label, value in table_rate_details(rate, columns):
+                prefix = f"  {label}: "
+                wrapped = terminal_wrap(value, width - len(prefix))
+                lines.append(prefix + wrapped[0])
+                lines.extend(" " * len(prefix) + line for line in wrapped[1:])
+    # Wrap scope/coverage and status text too; table rows already fit the selected width.
+    lines = [part for line in lines for part in (terminal_wrap(line, width) if line and not line.startswith(("+", "|", " ")) else [line])]
+    if columns & {"times", "transport", "nearby", "amenities"}:
+        for rate in snapshot["rates"]:
+            states = rate.get("property_detail_statuses") or {"times": {
+                "status": rate.get("property_times_status"), "error": rate.get("property_details_error")}}
+            stopped = next((state for state in states.values() if state["status"] in {"blocked", "rate_limited"}), None)
+            if stopped:
+                reason = stopped.get("error") or stopped["status"].replace("_", " ")
+                lines.append(f"Property detail lookup stopped ({reason}). Price quotes are still available.")
+                source = rate.get("property_details_source") or rate.get("property_times_source")
+                if source:
+                    lines.append(f"Open the property page in your browser: {source}")
+                break
     lines.extend(f"{e['status']}: {e['message']}" for e in snapshot["source_errors"])
     return "\n".join(lines) + "\n"
 
@@ -782,6 +1373,7 @@ def main(argv=None):
         command.add_argument("--max-pages", type=int, default=3, help="At most 20 pages per query; unfetched inventory remains partial")
         command.add_argument("--page-size", type=int, default=20)
         command.add_argument("--timeout", type=float, default=20, help="HTTP socket timeout in seconds, at most 60")
+        command.add_argument("--property-details", type=int, default=0, metavar="N", help="Check up to N property/stay scopes (0–20), at most 3 data requests each, for times, amenities and Area info")
         command.add_argument("--progress-json", action="store_true", help="Write page/search progress to stderr")
     saved = commands.add_parser("filter", help="Filter/export retained quotes without network access")
     saved.add_argument("--input", required=True, help="A JSON snapshot produced by this CLI")
@@ -797,6 +1389,10 @@ def main(argv=None):
         command.add_argument("--max-results", type=int, help="Limit exported rates; JSON retains every fetched raw candidate")
     for command in (search, compare, saved, imported):
         command.add_argument("--format", choices=["json", "summary", "csv", "table"], default="json")
+        command.add_argument("--columns", default="all", metavar="LIST",
+                             help=f"Show optional detail groups: {', '.join(DETAIL_COLUMNS)}. Use all (default) or none.")
+        command.add_argument("--omit-columns", default="", metavar="LIST",
+                             help="Hide these comma-separated detail groups from the selected output")
         command.add_argument("--output", help="Save the selected format here instead of stdout")
         command.add_argument("--snapshot", help="Save full replayable JSON separately; combine with --format summary for compact stdout")
     args = parser.parse_args(argv)
@@ -807,6 +1403,7 @@ def main(argv=None):
         if args.command == "inspect-har":
             print(json.dumps(inspect_har(args.input), indent=2))
             return 0
+        columns = select_columns(args.columns, args.omit_columns)
         if getattr(args, "max_results", None) is not None and args.max_results < 1:
             raise ValueError("max-results must be positive; omit it to keep all matching quotes")
         if getattr(args, "all_results", False) and args.max_results is not None:
@@ -818,6 +1415,8 @@ def main(argv=None):
             if args.output and Path(args.snapshot).resolve() == Path(args.output).resolve():
                 raise ValueError("snapshot and output must be different paths")
         if args.command in ("search", "compare"):
+            if not 0 <= args.property_details <= 20:
+                raise ValueError("property-details must be 0–20")
             if not 1 <= args.max_pages <= 20 or not 1 <= args.page_size <= 50:
                 raise ValueError("max-pages must be 1–20 and page-size 1–50")
             if not math.isfinite(args.timeout) or not 0 < args.timeout <= 60:
@@ -854,16 +1453,18 @@ def main(argv=None):
             snapshot["applied_filters"] = filters_from_args(args, {"property_types": None} if args.clear_filters else snapshot["applied_filters"])
             limit = args.max_results if args.max_results is not None else None if args.clear_filters or args.all_results else snapshot.get("max_results")
             (summarize_comparison if snapshot["kind"] == "booking_hotel_comparison" else summarize)(snapshot, limit)
+        if args.command in ("search", "compare") and args.property_details:
+            enrich_property_details(snapshot, args.property_details, args.timeout, progress=progress)
         if args.snapshot:
             Path(args.snapshot).write_text(render(snapshot, "json"), encoding="utf-8")
         if args.format == "summary":
-            view = compact_summary(snapshot)
+            view = select_output_details(compact_summary(snapshot), columns)
             view["snapshot_path"] = str(Path(args.snapshot).resolve()) if args.snapshot else None
             view["execution"] = {"command": args.command, "elapsed_seconds": round(time.monotonic() - command_started, 6),
                                  "http_requests": snapshot.get("timings", {}).get("http_requests", 0) if args.command in ("search", "compare") else 0}
             output = json.dumps(view, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n"
         else:
-            output = render(snapshot, args.format)
+            output = render(snapshot, args.format, columns)
         if args.output:
             Path(args.output).write_text(output, encoding="utf-8")
         else:

@@ -1,6 +1,6 @@
 # Booking.com hotel/resort CLI
 
-Implemented October 22, 2026 for the CLI portion of [hotel backlog #5](https://github.com/sabcodes/Travel-Agent-Skills/issues/5). Hotel UI and flight packaging are outside this increment. `hotel_tools.py` is independent of `main.py`, the flight UI, and the Airbnb provider.
+Implemented October 22, 2026 for the CLI portion of [hotel backlog #5](https://github.com/sabcodes/Travel-Agent-Skills/issues/5). The original increment was CLI-only. The December 1 update also connects hotel searches to Hotel Finder in the local flight/hotel app. `hotel_tools.py` remains independent of `main.py` and the Airbnb provider; flight/hotel packaging remains deferred.
 
 ## Retrieval evidence
 
@@ -75,6 +75,21 @@ The default live bound is three pages of 20 rows, with at most 20 pages/50 rows 
 For week/month or multi-location queries use `compare`; see the [ten use-case evaluations](hotel-use-cases.md) for exact commands and outcomes. `--start-date` and `--end-date` contain the complete stay, `--nights` is explicit, and `--date-step-days` defaults to daily check-ins. `--dry-run` emits the exact plan without fetching quotes. Comparison JSON retains each search, per-cell coverage and minima, plus global and per-location minima. `--unique-properties` selects each property's cheapest eligible offer before `--max-results`. Comparison CSV adds a global coverage record, per-query coverage records and the selected rate rows. `filter` preserves a saved result cap; `--all-results` clears only that cap, while `--clear-filters` also clears local filters. Nested output directories are created before live retrieval.
 
 HAR import chooses one explicit `FullSearch` response, retains captured filters and quote timestamps, and marks availability as `quoted_in_capture`. It does not replay captured headers or perform a fresh lookup. Only full response bodies in the supplied HAR format are supported; the initial HTML Apollo store is not imported. Keep raw HARs and normalized personal searches outside commits; `*.har` and `tmp/hotels/` are ignored.
+
+
+## Property details, December 1, 2026
+
+The supplied property HARs identify three read-only data operations that succeeded in fresh requests without captured cookies, authentication, session identifiers, or a browser:
+
+- `PropertyFaq` returns property-local check-in and checkout times in a labeled FAQ answer.
+- `Facilities` returns facility names, payment information, off-site flags and closures for the requested stay.
+- `PropertySurroundingsBlockDesktop` returns nearby attractions, restaurants/cafes, airports, nature and public transport. General distance labels and walking/driving route distances and times remain separate.
+
+A direct Circus Circus HTML request returned HTTP 202 and a JavaScript verification page. The CLI and Hotel Finder therefore use the data operations for opt-in `--property-details N`/UI lookups instead of requesting HTML. The HTML capture also contained House rules, but these three operations do not retrieve complete deposit, cancellation, age or pet policies. Such policies are not inferred from facility badges or FAQ times.
+
+Each selected property/stay scope makes at most three requests. The maximum is 20 scopes; the UI checks up to five. Cache keys include the hotel, stay dates, party, room count and currency because facility closures can depend on the stay. Detail statuses are recorded separately for times, amenities and Area info; partial failures preserve other groups. Denial/rate limiting stops further detail requests, while quotes remain usable. Sources and detail timestamps are separate from quote timestamps. Details are attached to retained raw offers for repeatable filtering and CSV/full-JSON/summary export.
+
+`--columns nearby` displays Area info and `--columns transport` displays transit. Both are available in the UI column picker. Fresh checks retrieved FAQ times and Area info for OYO Las Vegas and Circus Circus without authentication; earlier Facilities checks also succeeded for both. These observations establish the tested data path, not universal provider availability.
 
 ## Verification, October 22, 2026
 
