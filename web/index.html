@@ -10,7 +10,13 @@
 </head>
 <body>
 <main>
-  <header><a class="brand" href="/">↗ Travel Agent</a><span class="badge">LOCAL FLIGHT FINDER</span></header>
+  <header>
+    <a class="brand" href="/">↗ Travel Agent</a>
+    <nav class="finder-switch" aria-label="Finder mode">
+      <a href="/" aria-current="page">Flight Finder</a>
+      <a href="/hotels">Hotel Finder</a>
+    </nav>
+  </header>
   <section class="intro"><p class="eyebrow">A little flexibility goes a long way.</p><h1>Find your next getaway.</h1><p>Compare destinations and dates. See where your money takes you.</p></section>
   <p id="error" class="error" role="alert" hidden></p>
   <section id="progress-section" class="card progress-card" aria-label="Search progress" hidden>

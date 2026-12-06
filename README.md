@@ -6,7 +6,7 @@ The flight-only CLI defaults to **SFO**, with 50 selectable destinations. The co
 
 Use the lightweight local browser app to choose destinations, compare flexible dates, filter saved fares, and export a CSV. The same search and filtering commands work directly in the CLI, without an agent or a frontend build.
 
-For **hotel/resort prices**, use the [Booking.com hotel CLI](#hotelresort-cli-bookingcom) below. It supports fixed stays, flexible dates, multiple destinations, saved-result filters and CSV/JSON exports. Hotel searches are CLI only.
+For **hotel/resort prices**, switch to [Hotel Finder](#hotel-finder) in the app for a city and fixed stay dates. The [Booking.com hotel CLI](#hotelresort-cli-bookingcom) also supports flexible dates, multiple destinations, and saved-result filters.
 
 **Retrieve missing flight prices from the app.** Use **Retrieve missing prices (slower)** to check additional quotes in Chrome and update the table, filters and lowest fares. [See the demo](#recover-missing-singapore-prices-experimental).
 
@@ -124,7 +124,7 @@ The app uses Python's standard library and plain HTML/CSS/JavaScript, with no No
 
 Added locations persist in `~/Library/Application Support/Travel Agent/locations.json` on macOS; `--data-dir PATH` changes that folder. Additions belong to this local app and do not edit the checked-in presets. To use them directly in the CLI, add the same records to a full destination pool as described below; the local additions file is not a merged preset pool.
 
-The app serves only on `127.0.0.1`, runs one live search at a time, and executes fixed CLI commands without a shell. Refreshing the page reconnects to the active search or current results and restores the submitted search settings. Results live in temporary files until the app stops or another search replaces them; export before stopping. There is no searchable history. Search/filter/export data remains local except for the live provider requests and booking links you open. The agreed scope and verification criteria are in [docs/local-flight-ui.md](docs/local-flight-ui.md).
+The app serves only on `127.0.0.1` and keeps one active search per finder. Refreshing the page reconnects to the active search or current results and restores the submitted search settings. Results stay available until the app stops or another search replaces them. Export before stopping. Search and export data stays local except for live provider requests and external links you open. Flight verification criteria are in [docs/local-flight-ui.md](docs/local-flight-ui.md).
 
 Editing vacation length or other search settings marks the existing table as **previous results**. Click **Find flights** to fetch fares for the edited settings. The summary labels the actual trip length searched, so a saved five-day table cannot be mistaken for a new thirty-day search. A blank regular departure interval follows the vacation length; an explicit interval remains an independent sampling choice.
 
@@ -133,6 +133,22 @@ Under **Advanced options → Missing prices**, choose **Retry in browser (slower
 The browser check uses the saved route, dates, airline filters and layover limit. It verifies individual USD economy quotes before adding them to the results. Each lookup has a 90-second budget. Errors and remaining unpriced schedules appear in `browser_attempts` and `source_warnings`.
 
 The retry displays completed lookups, current stage and ETA (an initial estimate, then measured lookup times). Each completed lookup updates the fare table, destination/date minima, best-price banner and exports. Existing fares remain available while retrieving. Cancellation saves earlier completed lookups, closes the owned Chrome window and removes its temporary profile. Raw network captures and personal browser data are not stored by the app. Optional headless retries use a 45-second budget; prices may remain unavailable with any engine.
+
+### Hotel Finder
+
+Use the **Hotel Finder** switch at the top right of the app. Enter a city, check-in and checkout dates, and counts for adults, children, and rooms. Booking.com quotes use age 12 for each child entered, and the results show that assumption. Advanced options include maximum stay total, minimum review score, exact room count, and an optional lookup for check-in and checkout times, amenities, nearby places, and transit for up to five hotels. These lookups use at most three read-only data requests per hotel and show progress. The app checks up to three Booking.com search pages and displays up to 25 distinct properties, ranked by displayed total for the full party and stay.
+
+Open **Result columns** to select beds, times, location, transit, **Area info** (nearby attractions, dining, nature, and airports), room layout, amenities, photo links, or discounts. Changing columns uses the current results. **Save CSV** uses the selected detail columns and **Save full JSON** keeps the full result for CLI replay. Switch back to Flight Finder at any time.
+
+### Hotel Finder regression test
+
+The optional Playwright test starts an isolated local server and headless browser, then checks search, details, column selection, CSV/JSON, refresh, finder switching, and partial failures. It does not use personal browser data.
+
+```bash
+.venv/bin/python -B ui_hotel_test.py --browser chrome
+# Optional real Vegas search: seven adults, three rooms, February 19–22, 2027.
+.venv/bin/python -B ui_hotel_test.py --browser chrome --live
+```
 
 ### Browser regression test
 
@@ -451,6 +467,30 @@ Every award result has `availability_status: reported` and `verification_require
 
 `chase_partner_info` identifies possible loyalty programs through which an airline might be bookable. It is not an award price, live inventory, or a guarantee that the captured cash itinerary can be booked with transferred points. A transfer bonus is relevant only when its receiving loyalty program overlaps a usable program for that itinerary.
 
+### Airbnb-only CLI
+
+`airbnb_tools.py` is our own read-only Airbnb client, using Python's standard library. It does not use `pyairbnb`, a browser, captured cookies, login credentials, or a paid API. It reads Airbnb's public frontend client identifier from a fresh homepage response and sends public search requests. That identifier stays in memory and is not saved in snapshots.
+
+```bash
+.venv/bin/python -B airbnb_tools.py search --location 'Nashville, TN' \
+  --check-in 2027-02-19 --check-out 2027-02-22 --adults 6 \
+  --entire-place --min-beds 3 --min-bedrooms 1 --max-bedrooms 3 \
+  --max-results 10 --max-pages 3 --details 2 \
+  --snapshot tmp/airbnb/nashville.json --format table
+
+# Replay/filter the saved candidates without new provider requests.
+.venv/bin/python -B airbnb_tools.py filter --input tmp/airbnb/nashville.json \
+  --max-total-price 1200 --format csv --output tmp/airbnb/nashville.csv
+```
+
+The search is independent of flights. One listing is one offered unit; bedroom counts are not hotel room counts. Search supports adults, USD, entire-place selection, minimum beds/bedrooms/bathrooms, maximum bedrooms, displayed-stay/nightly budgets and result limits. `--max-pages` defaults to three, up to fifteen pages of eighteen cards. Results are deduplicated and ranked by the displayed stay total among fetched candidates, not by a claim of exhaustive inventory. `--max-results` accepts 1–100; `--details` checks at most twenty selected listings. `--progress-json` emits stage updates on stderr.
+
+Prices prefer the discounted amount and explicit cent-precision breakdown totals over rounded card prices. Nightly averages divide the correctly scoped stay total; multiplying a nightly-only quote is labeled an estimate. Null room-layout fields remain unknown; descriptions such as “4 queen beds” are retained and parsed. Photos, review counts, public approximate coordinates, cancellation/payment badges and price breakdowns remain attached. Taxes and final fee completeness remain unverified, and a cancellation badge is not a full refund policy.
+
+Optional details understand public JSON-LD and both known listing bootstrap containers. Capacity, photos and descriptions can be available while amenities or House rules remain absent. Details report `partial`, missing fields, errors and capacity mismatches explicitly; complete policies are not claimed. No host-profile, account, reservation, checkout or payment requests are made.
+
+Use `--format json` or `--snapshot` for full normalized, replayable data, `--format summary` for a shorter view, and `--format csv` or `table` for export/display. `filter --clear-filters` resets local filters over retained candidates; it does not broaden the original live search. Request failures retain completed pages and remain distinct from empty inventory. Raw HARs and `tmp/airbnb/` outputs are ignored by Git. The website operation is undocumented and may change.
+
 ### Flights and Airbnb stays
 
 ```bash
@@ -459,7 +499,7 @@ Every award result has `availability_status: reported` and `verification_require
   --max-nightly-price 500 --adults 4 --json
 ```
 
-Use `--stay-details` to enrich only the selected Airbnb cards with public amenities, photos, house rules, review signals, capacity, and description:
+The existing flight/stay packaging path also uses our owned Airbnb client. Use `--stay-details` to check only the selected listings for available public details; missing amenities, House rules and other fields remain explicit:
 
 ```bash
 .venv/bin/python main.py --flights --stays --stay-details --dest CUN \
@@ -498,19 +538,19 @@ Use any IATA origin for one search:
   --dates 2027-05-10:2027-05-17
 ```
 
-For persistent personal settings, create the ignored `config.local.json`:
+For persistent personal settings, create the ignored `config.personal.json`:
 
 ```bash
-cp config.json config.local.json
-# Edit config.local.json locally.
-.venv/bin/python main.py --config config.local.json
+cp config.json config.personal.json
+# Edit config.personal.json locally.
+.venv/bin/python main.py --config config.personal.json
 ```
 
 Do not replace the checked-in SFO/SJC defaults with personal airports merely to run a private search.
 
 ## Hotel/resort CLI (Booking.com)
 
-The experimental **CLI-only** [hotel_tools.py](hotel_tools.py) retrieves Booking.com hotel/resort search quotes through the website's read-only search operation. It uses Python's standard library: no browser, extra package, API key, account, captured cookie or security workaround is required. It runs independently of flights; the flight UI and legacy `main.py --stays` retain their current behavior.
+The experimental [hotel_tools.py](hotel_tools.py) retrieves Booking.com hotel/resort search quotes through the website's read-only search operation. It uses Python's standard library and works without a browser, extra package, API key, or account. It also supplies quotes to Hotel Finder in the local app.
 
 ```bash
 # From the project folder; Python 3.10+ is sufficient.
@@ -529,6 +569,26 @@ mkdir -p tmp/hotels
 ```
 
 Hotels and resorts are selected by default. Optional filters include other property types, meal plans, star ratings, minimum review score, free-cancellation badges, exact room counts and displayed nightly/total price ceilings. Use location names rather than airport codes; optional explicit Booking.com destination IDs pin ambiguous places. `--children-ages` and `--currency` are supported. Search defaults to at most three pages of 20 results; partial coverage is explicit. JSON retains raw candidates for repeatable local filtering, including `--clear-filters`. `--output` saves the selected format; only JSON can be replayed.
+
+Use `--format table` for an aligned terminal overview with prices, nightly averages, offered/requested rooms, and known extra charges. Long property names wrap to the terminal width. Selected optional fields appear in wrapped detail sections below the overview; use `--columns none` for just the compact table. CSV and JSON formats retain their existing structure.
+
+### Beds and check-in/check-out times
+
+Hotel output includes `room_details`: the name and offered count of each room type, reported beds per room, and alternative bed configurations. Alternatives are preserved separately, never summed. Numeric provider bed type IDs remain untranslated; missing bed counts are unknown, not zero.
+
+Hotel results also include the address, map coordinates, distance labels, available transport and walking descriptions, and the main property photo link. Room details include reported bedroom, bathroom, kitchen and living room counts, plus air conditioning. Property amenity badges describe the hotel as a whole. Advertised deals retain their labels, reported amounts and the displayed total before discounts when available. The CLI ranks by the same displayed stay total and makes no extra requests for these fields. Coverage varies by property.
+
+Use `--columns beds,location,discounts` to show only those optional detail groups, or `--omit-columns photos,amenities,transport` to hide those groups. The available groups are `times`, `beds`, `location`, `transport`, `nearby`, `layout`, `amenities`, `photos`, and `discounts`. The default is `--columns all`. Use `--columns none` for the core results. The options work with new searches and with `filter --input` for saved results, across all output formats. Use `--snapshot` to preserve the full details for later, even when the displayed or exported results have fewer fields.
+
+Add `--property-details 10` to `search` or `compare` to check up to ten selected property/stay scopes. Each scope uses at most three read-only Booking.com data requests: property FAQ for check-in/out times, Facilities for amenities, and Area info for nearby attractions, dining, airports, nature, and public transport. No browser, login, captured cookies, or API key is used. The lookup avoids the HTML page that can return a JavaScript challenge. Use `--columns times,amenities,transport,nearby` to display these groups.
+
+Times are local to each property. General distances, walking routes, and driving routes remain separate; missing walking directions are not inferred. Facility records preserve payment information and closures for the requested stay. Successful data remains available if another detail group fails. Access denial or rate limiting stops further detail requests, preserving earlier details and price quotes. Full cancellation, deposit, age, and pet policies are not fetched by these requests; open the property page for complete House rules. Saved JSON and CSV retain details, source, checked time, and per-group status; filtering saved results makes no additional requests. The bound is at most 20 property/stay scopes (60 detail requests).
+
+```bash
+.venv/bin/python hotel_tools.py search --location 'Las Vegas, Nevada' \
+  --check-in 2027-02-19 --check-out 2027-02-22 --adults 7 --rooms 3 \
+  --unique-properties --max-results 10 --property-details 10 --format table
+```
 
 ### Fixed dates, ratings and ten distinct properties
 
@@ -601,7 +661,7 @@ Discord and Slack incoming webhooks are supported. For Telegram, use a Bot API `
 ## Security and Access Policy
 
 - The tracked `config.json` contains no credentials.
-- Never commit `.env`, `.env.*`, `config.local.json`, credentials, private keys, webhooks, API tokens, or generated result exports.
+- Never commit `.env`, `.env.*`, `config.personal.json`, credentials, private keys, webhooks, API tokens, or generated result exports.
 - Public feed access checks each publisher's robots policy.
 - Disallowed paths and HTTP 401/403 responses are `blocked`; HTTP 429 is `rate-limited`; other failures are `unavailable`.
 - Temporary transport failures receive at most one retry; access denials are reported without retrying.

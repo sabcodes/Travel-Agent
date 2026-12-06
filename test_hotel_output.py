@@ -1,6 +1,7 @@
 """Compact output preserves decision facts while full snapshots stay replayable."""
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -74,6 +75,66 @@ class CompactHotelOutputTests(unittest.TestCase):
             self.assertEqual(view["last_stay"], ["2027-01-27", "2027-01-31"])
             self.assertEqual(len(json.loads(full.read_text())["queries"]), 27)
             fetch.assert_not_called()
+
+
+class TerminalHotelTableTests(unittest.TestCase):
+    @patch("hotel_tools.fetch_page", side_effect=provider)
+    def test_table_fits_terminal_width_and_keeps_full_names_and_numeric_values(self, fetch):
+        snapshot = hotels.search_hotels(query(), {})
+        snapshot["rates"][0]["name"] = "A long hotel name with every word retained across wrapped rows"
+        snapshot["rates"][0]["offered_rooms"] = 2
+        snapshot["rates"][0]["requested_rooms"] = 3
+        snapshot["rates"][0]["room_match"] = "different"
+        expected = snapshot["rates"][0]
+        for width in (40, 80, 120):
+            with self.subTest(width=width), patch("hotel_tools.shutil.get_terminal_size", return_value=os.terminal_size((width, 24))):
+                output = hotels.render(snapshot, "table", set())
+                self.assertNotIn("\t", output)
+                self.assertTrue(all(len(line) <= width for line in output.splitlines()))
+                self.assertIn("+", output)
+                self.assertIn(f"{expected['displayed_total']:,.2f}", output)
+                self.assertIn("2/3 !", output)
+                self.assertIn("Offered rooms differ", " ".join(output.split()))
+                self.assertNotIn("HOTEL DETAILS", output)
+                words = output.replace("|", " ").split()
+                self.assertIn("retained", words)
+                self.assertIn("wrapped", words)
+                borders = [line for line in output.splitlines() if line.startswith("+")]
+                self.assertTrue(borders)
+                self.assertEqual(len({len(line) for line in borders}), 1)
+
+    @patch("hotel_tools.fetch_page", side_effect=provider)
+    def test_selected_details_wrap_and_do_not_change_snapshot_or_other_formats(self, fetch):
+        snapshot = hotels.search_hotels(query(), {})
+        rate = snapshot["rates"][0]
+        rate.update(name="Hotel 東京", check_in_time="15:00", check_out_time="11:00",
+                    property_amenities=["A very long amenity description " * 10],
+                    nearby_places=[{"name": "Example museum", "walking_distance": "1 mi", "walking_time": "20 min"}])
+        before = json.dumps(snapshot, sort_keys=True)
+        with patch("hotel_tools.shutil.get_terminal_size", return_value=os.terminal_size((80, 24))):
+            table = hotels.render(snapshot, "table", {"times", "nearby"})
+        self.assertIn("Hotel 東京", table)
+        self.assertIn("Check-in time: 15:00", table)
+        self.assertIn("Checkout time: 11:00", table)
+        self.assertIn("Example museum", table)
+        self.assertNotIn("Amenities:", table)
+        self.assertNotIn("Photo:", table)
+        self.assertEqual(json.dumps(snapshot, sort_keys=True), before)
+        self.assertEqual(json.loads(hotels.render(snapshot, "json")), snapshot)
+        self.assertIn("Hotel 東京", hotels.render(snapshot, "csv"))
+
+    @patch("hotel_tools.fetch_page", side_effect=provider)
+    def test_comparison_table_keeps_each_stay_scope_and_empty_results_are_explicit(self, fetch):
+        plan = hotels.comparison_plan(["Maui", "San Juan"], BASE, "2027-01-11", "2027-01-15", 4)
+        snapshot = hotels.compare_hotels(plan, {}, max_results=2)
+        output = hotels.render(snapshot, "table", set())
+        for rate in snapshot["rates"]:
+            self.assertIn(rate["search_location"], output)
+            self.assertIn(rate["check_in"], output)
+            self.assertIn(rate["check_out"], output)
+        snapshot["rates"] = []
+        snapshot["matching_rate_count"] = 0
+        self.assertIn("No matching hotel quotes.", hotels.render(snapshot, "table", set()))
 
 
 if __name__ == "__main__":

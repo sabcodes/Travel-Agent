@@ -173,7 +173,7 @@ def parse_args():
     parser.add_argument("--max-nightly-price", type=float, help="Maximum nightly accommodation budget in USD")
     parser.add_argument("--adults", type=int, help="Number of accommodation guests")
     parser.add_argument("--stay-location", type=str, help="City/location for worldwide Airbnb lookup (e.g. 'Paris, France')")
-    parser.add_argument("--stay-details", action="store_true", help="Fetch amenities, photos, rules, and review data for selected Airbnb stays")
+    parser.add_argument("--stay-details", action="store_true", help="Check public listing details for selected Airbnb stays; unavailable fields remain explicit")
     parser.add_argument("--dates", type=str, help="Specific departure:return pair (e.g. 2026-11-13:2026-11-20)")
     parser.add_argument("--json", action="store_true", help="Output results in JSON format")
     parser.add_argument("--output", type=str, help="File path to save JSON output")

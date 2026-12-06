@@ -1,12 +1,12 @@
 # Public awards, offers, and stays
 
-Read this reference when the request includes these lanes. Awards, offers and Airbnb use `main.py` with explicit modes and `--json --output PATH`; the saved file is canonical because legacy workflows can log to stdout. Hotel quotes use `hotel_tools.py`; cash-only work uses `flight_tools.py`.
+Read this reference when the request includes these lanes. Awards, offers and legacy combined flight/stay scans use `main.py` with explicit modes and `--json --output PATH`; the saved file is canonical because legacy workflows can log to stdout. Hotel quotes use `hotel_tools.py`; cash-only work uses `flight_tools.py`.
 
 | Need | Mode | Evidence |
 |---|---|---|
 | Public award stories | `--award-deals` | Reported leads requiring live verification |
 | Issuer offers or transfer bonuses | `--deals` | Public promotions |
-| Stay research | `--stays` | Public Airbnb cards and hotel/Airbnb links |
+| Airbnb-only research | `airbnb_tools.py search` | Public rental quotes; see [Airbnb workflow](airbnb.md) |
 | Hotel/resort prices | `hotel_tools.py search` | Booking.com displayed party/stay quotes; independent of flights |
 | Cash + awards + offers, excluding stays | `--flights --award-deals --deals` | Explicit flags keep stays out |
 
@@ -43,8 +43,8 @@ Tag offers with matching issuers: Chase, American Express, and/or Capital One. P
 
 ## Stay evidence
 
-For hotel/resort quotes, use the standalone `hotel_tools.py` CLI. Read [Booking.com commands and price semantics](../../../../docs/booking-hotel-pricing.md) before searching or comparing hotels. It defaults to hotels/resorts and supports dates, adults, rooms, child ages, currency and optional filters. Use JSON for provenance and replay; `filter` and CSV export run locally. Inspect offered rooms, excluded charges, incomplete terms and coverage alongside displayed prices. HAR imports are historical evidence. This CLI has no UI and needs no browser, account, token or added dependency.
+For hotel/resort quotes, use the standalone `hotel_tools.py` CLI. Read [Booking.com commands and price semantics](../../../../docs/booking-hotel-pricing.md) before searching or comparing hotels. It defaults to hotels/resorts and supports dates, adults, rooms, child ages, currency and optional filters. Use JSON for provenance and replay; `filter` and CSV export run locally. Inspect offered rooms, excluded charges, incomplete terms and coverage alongside displayed prices. HAR imports are historical evidence. The same quotes back Hotel Finder in the local app; retrieval needs no browser, account or added package.
 
 `--stays` enables flights internally. Preserve flight failures in `source_errors` and independently report hotel/Airbnb search links. Hotel links are handoffs, not ranked live prices. Public Airbnb cards can include room type, beds, bedrooms, bathrooms, approximate coordinates; `--stay-details` requests richer public details.
 
-Packages inherit actual flight dates. Preserve totals versus nightly estimates, capacity, fee/tax limitations, provider errors, and listing descriptions. Adults remain accommodation guests, not flight passengers.
+For Airbnb-only requests, use [our own CLI](airbnb.md) rather than starting a flight scan. Legacy packages currently reuse flight departure/return dates; validate destination arrival dates before interpreting them as stay dates. Preserve totals versus nightly estimates, capacity, fee/tax limitations, provider errors, and listing descriptions. Adults remain accommodation guests, not flight passengers.

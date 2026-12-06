@@ -1,6 +1,6 @@
 ---
 name: deal-tracker
-description: Search and compare cash flights and Booking.com hotel/resort quotes, including flexible dates and multiple locations; analyze saved results and research public award deals and Chase, Amex, or Capital One offers.
+description: Search and compare cash flights, Booking.com hotel/resort quotes, and Airbnb rental quotes, including flexible dates and multiple locations; analyze saved results and research public award deals and Chase, Amex, or Capital One offers.
 ---
 
 # Travel Deal Tracker
@@ -11,7 +11,8 @@ Read only the reference needed for the requested lane:
 
 - **Hotel/resort quotes, flexible stay dates, multiple places, or saved hotel results:** [hotel workflow](references/hotels.md). Use `hotel_tools.py`; keep the full snapshot on disk and return compact summaries.
 - **Cash flights or the local flight app:** [flight workflow](references/flights.md). Use `flight_tools.py` or `flight_ui.py`.
-- **Public award reports, card/transfer offers or Airbnb:** [other lanes](references/other-lanes.md). These retain the legacy `main.py` modes.
+- **Airbnb rentals, listing layouts or saved Airbnb results:** [Airbnb workflow](references/airbnb.md). Use our own `airbnb_tools.py` CLI.
+- **Public award reports, card/transfer offers or combined legacy scans:** [other lanes](references/other-lanes.md).
 
 Preserve the requested lane and distinguish observed quotes, partial coverage and provider failures. A saved-result filter is not a fresh availability check.
 

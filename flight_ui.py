@@ -1,4 +1,4 @@
-"""Local browser UI backed by the flight_tools CLI; no web dependencies."""
+"""Local browser UI for flight and hotel searches; no web dependencies."""
 import argparse
 import copy
 import csv
@@ -18,11 +18,103 @@ import uuid
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
+import hotel_tools
 from flight_tools import ROOT, load_pool, normalized
 
 LIMITS = ("max_price", "max_stops", "max_duration_hours", "max_layover_hours")
+HOTEL_QUOTE_CHILD_AGE = 12
+ASSETS = {
+    "/": ("index.html", "text/html"),
+    "/hotels": ("hotels.html", "text/html"),
+    "/app.js": ("app.js", "text/javascript"),
+    "/hotels.js": ("hotels.js", "text/javascript"),
+    "/style.css": ("style.css", "text/css"),
+}
+
+
+class HotelSearch:
+    """Retain one search across page refreshes and finder switches."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.job = {"status": "idle"}
+        self.snapshot = None
+
+    def start(self, values):
+        text_fields = ("location", "check_in", "check_out", "property_types")
+        if any(not isinstance(values.get(key, ""), str) for key in text_fields):
+            raise ValueError("Enter a city, dates, and property type")
+        query = {key: values.get(key, "").strip() for key in text_fields[:3]}
+        ages = values.get("children_ages", [])
+        if "children" in values:
+            count = values["children"]
+            if type(count) is not int or not 0 <= count <= 10:
+                raise ValueError("Children must be a whole number from 0 to 10")
+            # The provider prices children by age, so a count-only quote needs an explicit assumption.
+            ages = [HOTEL_QUOTE_CHILD_AGE] * count
+            if count:
+                query["assumed_child_age"] = HOTEL_QUOTE_CHILD_AGE
+        query.update(adults=values.get("adults"), rooms=values.get("rooms"),
+                     children_ages=ages, currency="USD")
+        hotel_tools.validate_query(query)
+
+        filters = {"property_types": hotel_tools.split_values(values.get("property_types", "hotel,resort")),
+                   "unique_properties": True}
+        for key in ("max_total_price", "min_review_score"):
+            value = values.get(key)
+            if value is not None:
+                if type(value) not in (int, float):
+                    raise ValueError("Price and review score must be numbers")
+                filters[key] = value
+        for key in ("exact_rooms", "lookup_times"):
+            if type(values.get(key, False)) is not bool:
+                raise ValueError("Invalid hotel search options")
+        filters["exact_rooms"] = values.get("exact_rooms", False)
+        hotel_tools.validate_filters(filters)
+        settings = {**query, **filters, "children": len(ages), "lookup_times": values.get("lookup_times", False)}
+        with self.lock:
+            if self.job["status"] == "running":
+                raise ValueError("A hotel search is already running")
+            self.job = {"status": "running", "id": uuid.uuid4().hex, "settings": settings, "message": "Searching Booking.com…"}
+            self.snapshot = None
+            threading.Thread(target=self.run, args=(query, filters, settings["lookup_times"]), daemon=True).start()
+            return dict(self.job)
+
+    def progress(self, message):
+        with self.lock:
+            self.job["message"] = message
+
+    def run(self, query, filters, lookup_times):
+        try:
+            snapshot = hotel_tools.search_hotels(
+                query, filters, max_pages=3, timeout=12, max_results=25,
+                progress=lambda event: self.progress(f"Checking page {event['page']} of up to {event['max_pages']}…"),
+            )
+            if lookup_times and snapshot["rates"] and not snapshot["source_errors"]:
+                self.progress("Checking times, amenities, and Area info for up to five hotels…")
+                hotel_tools.enrich_property_details(snapshot, limit=5, timeout=6,
+                    progress=lambda event: self.progress(
+                        f"Checking {event['group'] if event['group'] != 'area' else 'Area info'} "
+                        f"for {event['property']} ({event['index']}/{event['limit']})…"))
+        except Exception:
+            with self.lock:
+                self.job.update(status="error", message="The hotel search could not finish. Please try again.")
+            return
+        with self.lock:
+            self.snapshot = snapshot
+            self.job.update(status="done", message="")
+
+    def state(self):
+        with self.lock:
+            return dict(self.job)
+
+    def result(self):
+        with self.lock:
+            if self.snapshot is None:
+                raise ValueError("No completed hotel search yet")
+            return self.snapshot
 
 
 def stop_process(process, force=False):
@@ -141,6 +233,7 @@ class App:
         self.process = None
         self.worker = None
         self.csrf = secrets.token_urlsafe(32)
+        self.hotels = HotelSearch()
 
     def pool(self):
         presets = load_pool(ROOT / "flight_destinations.json")
@@ -384,7 +477,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed_host():
             self.send({"error": "Use the local 127.0.0.1 address"}, status=403)
             return
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         app = self.server.app
         try:
             if path == "/api/destinations":
@@ -397,10 +491,25 @@ class Handler(BaseHTTPRequestHandler):
                 self.send(csv_table(app.result()), "text/csv; charset=utf-8", download="flight-comparison.csv")
             elif path == "/api/export.json":
                 self.send(json.dumps(app.result(), indent=2, ensure_ascii=False).encode(), "application/octet-stream", download="flight-results.json")
-            elif path in ("/", "/app.js", "/style.css"):
-                filename = {"/": "index.html", "/app.js": "app.js", "/style.css": "style.css"}[path]
-                body = (ROOT / "web" / filename).read_bytes().replace(b"__CSRF_TOKEN__", app.csrf.encode())
-                kind = {"/": "text/html", "/app.js": "text/javascript", "/style.css": "text/css"}[path]
+            elif path == "/api/hotels/state":
+                self.send(app.hotels.state())
+            elif path == "/api/hotels/result":
+                result = app.hotels.result()
+                fields = ("query", "rates", "coverage", "matching_rate_count", "status", "source_errors")
+                self.send({key: result[key] for key in fields})
+            elif path == "/api/hotels/export.csv":
+                include = parse_qs(url.query).get("columns", ["all"])[0]
+                columns = hotel_tools.select_columns(include, "")
+                data = hotel_tools.csv_export(app.hotels.result(), columns)
+                self.send(data.encode("utf-8-sig"), "text/csv; charset=utf-8", download="hotel-results.csv")
+            elif path == "/api/hotels/export.json":
+                data = hotel_tools.render(app.hotels.result(), "json")
+                self.send(data.encode(), "application/octet-stream", download="hotel-results.json")
+            elif path in ASSETS:
+                filename, kind = ASSETS[path]
+                body = (ROOT / "web" / filename).read_bytes()
+                if kind == "text/html":
+                    body = body.replace(b"__CSRF_TOKEN__", app.csrf.encode())
                 self.send(body, kind + "; charset=utf-8")
             else:
                 self.send({"error": "Not found"}, status=404)
@@ -426,6 +535,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send({"total": plan["summary"]["planned_searches"], "windows": len(plan["query"]["date_pairs"])})
             elif path == "/api/search":
                 self.send(app.start(values))
+            elif path == "/api/hotels/search":
+                self.send(app.hotels.start(values))
             elif path == "/api/retry-missing":
                 self.send(app.retry_missing(values))
             elif path == "/api/locations":
